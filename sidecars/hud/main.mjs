@@ -23,6 +23,13 @@ import {
   refreshAgentQuota,
 } from './metrics.mjs';
 import { computeSessionUsage, createUsageScanner, loadPricing } from './usage.mjs';
+import {
+  FIVE_H_MS,
+  WEEK_MS,
+  estimateBucketHybrid,
+  estimateBucketMagpie,
+} from './quota_estimator.mjs';
+import { createQuotaStore } from './quota_store.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -606,6 +613,147 @@ function mergeChildMeta(prev, next) {
   };
 }
 
+function resolveQuotaStateDir() {
+  const dataDir = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
+  if (dataDir) return dataDir;
+  return join(resolveDesktopAppData(), 'sidecar_data', 'agy-hud', 'hud', 'data');
+}
+
+function enrichQuotaPoolsWithEstimates(pools, quotaFetchedAt, nowMs = Date.now()) {
+  if (!Array.isArray(pools) || pools.length === 0) {
+    return { enrichedPools: [], estFingerprint: '' };
+  }
+
+  const queries = [];
+  for (const pool of pools) {
+    const buckets = Array.isArray(pool.buckets) ? pool.buckets : [];
+    for (const b of buckets) {
+      if (b.window !== '5h' && b.window !== 'weekly') continue;
+      const resetTimeMs = b.resetTime ? Date.parse(b.resetTime) : NaN;
+      if (!Number.isFinite(resetTimeMs)) continue;
+      const spanMs = b.window === 'weekly' ? WEEK_MS : FIVE_H_MS;
+      const hints = quotaStore.peekBucketHints(pool.id, b.window);
+      const nominalStart = resetTimeMs - spanMs;
+      const startMs =
+        Number.isFinite(hints.observedStartMs) &&
+        hints.observedStartMs > nominalStart &&
+        hints.observedStartMs < nowMs
+          ? hints.observedStartMs
+          : nominalStart;
+      queries.push({
+        key: `${pool.id}:${b.window}`,
+        poolId: pool.id,
+        startMs,
+        endMs: nowMs,
+        recentWindowMs: b.window === 'weekly' ? 24 * 3600_000 : 45 * 60_000,
+        drySinceMs: hints.dryFirstMs || 0,
+      });
+    }
+  }
+
+  const usageRes = usageScanner.getPoolWindowUsage(queries, { nowMs });
+  const fpParts = [];
+
+  const enrichedPools = pools.map((pool) => {
+    const rawBuckets = Array.isArray(pool.buckets) ? pool.buckets : [];
+    const nextBuckets = rawBuckets.map((b) => {
+      if (b.window !== '5h' && b.window !== 'weekly') return b;
+      const key = `${pool.id}:${b.window}`;
+      const resetTimeMs = b.resetTime ? Date.parse(b.resetTime) : NaN;
+      const spanMs = b.window === 'weekly' ? WEEK_MS : FIVE_H_MS;
+      const hasFrac = b.remainingFraction !== null && b.remainingFraction !== undefined;
+      const usedPct = hasFrac ? Math.max(0, Math.min(100, (1 - b.remainingFraction) * 100)) : 0;
+      const localUsage = usageRes.results.get(key) || {
+        calls: 0,
+        inp: 0,
+        cache: 0,
+        out: 0,
+        netTok: 0,
+        totalTok: 0,
+        costUsd: 0,
+        recentCostUsd: 0,
+        dryCalls: 0,
+        byModel: [],
+      };
+
+      const storeState = hasFrac && Number.isFinite(resetTimeMs)
+        ? quotaStore.recordAndGetState({
+            poolId: pool.id,
+            window: b.window,
+            usedPct,
+            resetTimeMs,
+            spanMs,
+            nowMs,
+            quotaFetchedAt: quotaFetchedAt || nowMs,
+            localUsage,
+            recentDryCalls: localUsage.dryCalls || 0,
+          })
+        : {
+            observedStartMs: null,
+            dryRunPaidOtherwise: false,
+            snapshots: [],
+            prior: null,
+            prevCarriedHold: null,
+            recentBurnPctPerHour: null,
+          };
+
+      const estInput = {
+        window: b.window,
+        usedPct,
+        resetTimeMs,
+        spanMs,
+        observedStartMs: storeState.observedStartMs,
+        firstLogMs: usageRes.firstLogMs,
+        dryRunPaidOtherwise: storeState.dryRunPaidOtherwise,
+        localUsage,
+        snapshots: storeState.snapshots,
+        prior: storeState.prior,
+        prevCarriedHold: storeState.prevCarriedHold,
+        recentBurnPctPerHour: storeState.recentBurnPctPerHour,
+        recentLocalCostUsd: localUsage.recentCostUsd,
+        recentWindowHours: b.window === 'weekly' ? 24 : 0.75,
+      };
+
+      const hybrid = estimateBucketHybrid(estInput, nowMs);
+      const magpie = estimateBucketMagpie(estInput, nowMs);
+
+      if (hybrid.ok && hybrid.source !== 'prior') {
+        quotaStore.noteEstimateMeta(pool.id, b.window, {
+          estFullUsd: hybrid.estFullUsd,
+          estFullNetTok: hybrid.estFullNetTok,
+          estFullTotalTok: hybrid.estFullTotalTok,
+          leakDetected: hybrid.leakDetected,
+          regimeShift: hybrid.regimeShift,
+        });
+      }
+
+      const fullRound = hybrid.ok && Number.isFinite(hybrid.estFullUsd) ? Math.round(hybrid.estFullUsd) : 'x';
+      const costRound = Math.round((localUsage.costUsd || 0) * 10);
+      fpParts.push(`${key}:${fullRound}:${hybrid.confidence || ''}:${hybrid.runway?.status || ''}:${costRound}`);
+
+      return {
+        ...b,
+        estimate: {
+          hybrid,
+          magpie,
+          localUsage: {
+            calls: localUsage.calls,
+            costUsd: Number((localUsage.costUsd || 0).toFixed(2)),
+            netTok: localUsage.netTok,
+            totalTok: localUsage.totalTok,
+            byModel: localUsage.byModel,
+          },
+          pricingUpdatedAt: usageRes.pricingUpdatedAt || '',
+        },
+      };
+    });
+
+    return { ...pool, buckets: nextBuckets };
+  });
+
+  return { enrichedPools, estFingerprint: fpParts.sort().join(',') };
+}
+
 async function buildMetricsPayload(rootConv, clientEtag = '', { forceQuota = false } = {}) {
   const appData = resolveAppDataForConv(rootConv);
   const quotaRes = await getQuotaIndex({ force: forceQuota });
@@ -656,6 +804,11 @@ async function buildMetricsPayload(rootConv, clientEtag = '', { forceQuota = fal
   const models = aggregateModelSpeeds(allAgents, quotaIndex);
   const pricing = loadPricing(join(__dirname, 'pricing.json'));
   const sessionCost = computeSessionUsage(allAgents, pricing.data);
+  const { enrichedPools, estFingerprint } = enrichQuotaPoolsWithEstimates(
+    quotaRes.pools,
+    quotaRes.fetchedAt,
+    Date.now()
+  );
 
   const mainPublic = {
     ...stripCalls(mainSnapshot),
@@ -686,7 +839,7 @@ async function buildMetricsPayload(rootConv, clientEtag = '', { forceQuota = fal
       a.label,
     ].join(':'))
     .join('|');
-  const etag = `${PLUGIN_VERSION}#${rootConv}#${quotaRes.fingerprint}#${pricing.fp || pricing.data?.updatedAt || ''}#${agentSig}`;
+  const etag = `${PLUGIN_VERSION}#${rootConv}#${quotaRes.fingerprint}#${estFingerprint}#${pricing.fp || pricing.data?.updatedAt || ''}#${agentSig}`;
 
   if (!forceQuota && clientEtag && clientEtag === etag) {
     return { conversationId: rootConv, version: PLUGIN_VERSION, ready: true, unchanged: true, etag };
@@ -702,7 +855,7 @@ async function buildMetricsPayload(rootConv, clientEtag = '', { forceQuota = fal
     main: mainPublic,
     subagents: subagentsPublic,
     models,
-    quotaPools: quotaRes.pools,
+    quotaPools: enrichedPools,
     sessionCost,
     sessionTotals: {
       agentCount: allAgents.length,
@@ -717,6 +870,9 @@ const app = new SidecarApp();
 const usageScanner = createUsageScanner({
   appData: resolveDesktopAppData(),
   pricingPath: join(__dirname, 'pricing.json'),
+});
+const quotaStore = createQuotaStore({
+  stateDir: resolveQuotaStateDir(),
 });
 
 app.page('/', () =>

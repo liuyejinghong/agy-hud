@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { classifyModelPool } from './quota_estimator.mjs';
 
 const FALLBACK_PRICING = {
   default: {
@@ -180,11 +181,14 @@ export function resolveModelRate(modelId, pricingData = FALLBACK_PRICING, dateSt
 }
 
 /**
- * Parses one transcript.jsonl file text into compact (date, hour, model) usage buckets.
+ * Single-pass parser producing hourly buckets (for /api/usage), minute-level
+ * buckets (for exact 5h / weekly quota estimation), and earliest timestamp.
  */
-export function parseTranscriptUsage(text) {
-  const buckets = new Map(); // "YYYY-MM-DD|HH|model" -> { dateKey, hour, model, inp, cache, out, calls }
-  if (!text) return [];
+export function parseTranscriptDetailed(text) {
+  const hourBuckets = new Map();   // "YYYY-MM-DD|HH|model" -> { dateKey, hour, model, inp, cache, out, calls }
+  const minuteBuckets = new Map(); // "minMs|model" -> { minMs, dateKey, model, inp, cache, out, calls }
+  let minTsMs = null;
+  if (!text) return { rows: [], minuteRows: [], minTsMs: null };
 
   let start = 0;
   const len = text.length;
@@ -212,24 +216,49 @@ export function parseTranscriptUsage(text) {
     const out = Math.max(0, Number(d.output_tokens) || 0);
     if (inp === 0 && cache === 0 && out === 0) continue;
 
+    if (minTsMs === null || tsMs < minTsMs) minTsMs = tsMs;
+
     const dt = new Date(tsMs);
     const dateKey = localDateKey(dt);
     const hour = dt.getHours();
+    const minMs = Math.floor(tsMs / 60_000) * 60_000;
     const model = String(d.model || 'unknown').trim() || 'unknown';
-    const key = `${dateKey}|${hour}|${model}`;
 
-    let b = buckets.get(key);
-    if (!b) {
-      b = { dateKey, hour, model, inp: 0, cache: 0, out: 0, calls: 0 };
-      buckets.set(key, b);
+    const hKey = `${dateKey}|${hour}|${model}`;
+    let hb = hourBuckets.get(hKey);
+    if (!hb) {
+      hb = { dateKey, hour, model, inp: 0, cache: 0, out: 0, calls: 0 };
+      hourBuckets.set(hKey, hb);
     }
-    b.inp += inp;
-    b.cache += cache;
-    b.out += out;
-    b.calls += 1;
+    hb.inp += inp;
+    hb.cache += cache;
+    hb.out += out;
+    hb.calls += 1;
+
+    const mKey = `${minMs}|${model}`;
+    let mb = minuteBuckets.get(mKey);
+    if (!mb) {
+      mb = { minMs, dateKey, model, inp: 0, cache: 0, out: 0, calls: 0 };
+      minuteBuckets.set(mKey, mb);
+    }
+    mb.inp += inp;
+    mb.cache += cache;
+    mb.out += out;
+    mb.calls += 1;
   }
 
-  return [...buckets.values()];
+  return {
+    rows: [...hourBuckets.values()],
+    minuteRows: [...minuteBuckets.values()],
+    minTsMs,
+  };
+}
+
+/**
+ * Parses one transcript.jsonl file text into compact (date, hour, model) usage buckets.
+ */
+export function parseTranscriptUsage(text) {
+  return parseTranscriptDetailed(text).rows;
 }
 
 function emptyPeriod() {
@@ -407,7 +436,13 @@ export function createUsageScanner({ appData, pricingPath }) {
         if (!prev || prev.fp !== fp) {
           try {
             const text = readFileSync(p, 'utf-8');
-            fileCache.set(p, { fp, rows: parseTranscriptUsage(text) });
+            const parsed = parseTranscriptDetailed(text);
+            fileCache.set(p, {
+              fp,
+              rows: parsed.rows,
+              minuteRows: parsed.minuteRows,
+              minTsMs: parsed.minTsMs,
+            });
           } catch {
             // Keep previous on transient read failure
           }
@@ -529,5 +564,118 @@ export function createUsageScanner({ appData, pricingPath }) {
     return payload;
   }
 
-  return { getSnapshot: buildSnapshot };
+  function getPoolWindowUsage(queries = [], { force = false, nowMs = Date.now() } = {}) {
+    if (force || lastScanAt === 0 || nowMs - lastScanAt >= 2000) {
+      refreshFiles(nowMs);
+    }
+    const { data: pricingData } = loadPricing(pricingPath);
+
+    let firstLogMs = null;
+    for (const entry of fileCache.values()) {
+      if (Number.isFinite(entry.minTsMs) && (firstLogMs === null || entry.minTsMs < firstLogMs)) {
+        firstLogMs = entry.minTsMs;
+      }
+    }
+
+    const prepared = queries
+      .filter((q) => q && q.key && Number.isFinite(q.startMs) && Number.isFinite(q.endMs))
+      .map((q) => ({
+        ...q,
+        startAligned: Math.floor(q.startMs / 60_000) * 60_000,
+        recentStartAligned: Number.isFinite(q.recentWindowMs) && q.recentWindowMs > 0
+          ? Math.floor((q.endMs - q.recentWindowMs) / 60_000) * 60_000
+          : null,
+        drySinceAligned: Number.isFinite(q.drySinceMs) && q.drySinceMs > 0
+          ? Math.ceil((q.drySinceMs + 60_000) / 60_000) * 60_000
+          : null,
+        acc: {
+          calls: 0,
+          inp: 0,
+          cache: 0,
+          out: 0,
+          netTok: 0,
+          totalTok: 0,
+          costUsd: 0,
+          recentCostUsd: 0,
+          dryCalls: 0,
+          byModelMap: new Map(),
+        },
+      }));
+
+    if (prepared.length > 0) {
+      let minStart = Infinity;
+      let maxEnd = -Infinity;
+      for (const q of prepared) {
+        if (q.startAligned < minStart) minStart = q.startAligned;
+        if (q.endMs > maxEnd) maxEnd = q.endMs;
+      }
+
+      for (const entry of fileCache.values()) {
+        const mRows = entry.minuteRows;
+        if (!Array.isArray(mRows) || mRows.length === 0) continue;
+        for (const row of mRows) {
+          if (row.minMs < minStart || row.minMs > maxEnd) continue;
+          const poolId = classifyModelPool(row.model);
+          let rate = null;
+          let usd = 0;
+
+          for (const q of prepared) {
+            if (q.poolId !== poolId) continue;
+            if (row.minMs < q.startAligned || row.minMs > q.endMs) continue;
+            if (!rate) {
+              rate = resolveModelRate(row.model, pricingData, row.dateKey);
+              usd =
+                (row.inp / 1e6) * rate.input +
+                (row.cache / 1e6) * rate.cacheRead +
+                (row.out / 1e6) * rate.output;
+            }
+            const a = q.acc;
+            a.calls += row.calls;
+            a.inp += row.inp;
+            a.cache += row.cache;
+            a.out += row.out;
+            a.netTok += row.inp + row.out;
+            a.totalTok += row.inp + row.cache + row.out;
+            a.costUsd += usd;
+            a.byModelMap.set(rate.displayName, (a.byModelMap.get(rate.displayName) || 0) + usd);
+            if (q.recentStartAligned !== null && row.minMs >= q.recentStartAligned) {
+              a.recentCostUsd += usd;
+            }
+            if (q.drySinceAligned !== null && row.minMs >= q.drySinceAligned) {
+              a.dryCalls += row.calls;
+            }
+          }
+        }
+      }
+    }
+
+    const results = new Map();
+    for (const q of prepared) {
+      const a = q.acc;
+      const byModel = [...a.byModelMap.entries()]
+        .map(([name, usd]) => ({ name, usd: Number(usd.toFixed(2)) }))
+        .sort((x, y) => y.usd - x.usd)
+        .slice(0, 5);
+      results.set(q.key, {
+        calls: a.calls,
+        inp: a.inp,
+        cache: a.cache,
+        out: a.out,
+        netTok: a.netTok,
+        totalTok: a.totalTok,
+        costUsd: Number(a.costUsd.toFixed(4)),
+        recentCostUsd: Number(a.recentCostUsd.toFixed(4)),
+        dryCalls: a.dryCalls,
+        byModel,
+      });
+    }
+
+    return {
+      firstLogMs,
+      pricingUpdatedAt: pricingData?.updatedAt || '',
+      results,
+    };
+  }
+
+  return { getSnapshot: buildSnapshot, getPoolWindowUsage };
 }

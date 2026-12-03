@@ -37,6 +37,8 @@
     onlyFocusedModels: false,
     showIdleSubs: false,
     quotaMode: loadPref('agyHud.quotaMode', 'remaining', 'pulse.quotaMode'), // 'remaining' | 'used'
+    quotaEstUnit: loadPref('agyHud.quotaEstUnit', 'usd'),                    // 'usd' | 'tok'
+    openQuotaDetails: new Set(),
     usageScope: loadPref('agyHud.usageScope', 'all'),                        // 'session' | 'all'
     usageMode: loadPref('agyHud.usageMode', 'all', 'pulse.usageMode'),       // 'usd' | 'all' | 'net'
     usageRange: loadPref('agyHud.usageRange', 'today', 'pulse.usageRange'),   // 'today' | '7d' | '30d'
@@ -112,6 +114,57 @@
     const n = Number(v);
     if (n >= 100) return `$${n.toFixed(1)}`;
     return `$${n.toFixed(2)}`;
+  }
+
+  function fmtEstUsd(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—';
+    const n = Number(v);
+    if (n >= 1000) return `$${Math.round(n).toLocaleString('en-US')}`;
+    if (n >= 100) return `$${Math.round(n)}`;
+    if (n >= 10) return `$${n.toFixed(1)}`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function fmtHoursCompact(h) {
+    if (!Number.isFinite(Number(h)) || Number(h) <= 0) return '<1m';
+    const mins = Math.round(Number(h) * 60);
+    if (mins < 60) return `${Math.max(1, mins)}m`;
+    if (mins >= 1440) {
+      const d = Math.floor(mins / 1440);
+      const remH = Math.floor((mins % 1440) / 60);
+      return remH > 0 ? `${d}d${remH}h` : `${d}d`;
+    }
+    const hr = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${hr}h${m}m` : `${hr}h`;
+  }
+
+  function estWhyText(why) {
+    if (!why) return '—';
+    const key = `quota.why.${why}`;
+    const out = t(key);
+    return out === key ? why : out;
+  }
+
+  function estConfMeta(hybrid) {
+    if (!hybrid) return { cls: 'prior', text: '—' };
+    if (hybrid.leakDetected) return { cls: 'warn', text: t('quota.tagLeak') };
+    if (hybrid.regimeShift) return { cls: 'warn', text: t('quota.tagShift') };
+    const cls = hybrid.confidence || 'prior';
+    return { cls, text: t(`quota.conf.${cls}`) };
+  }
+
+  function renderRunwayText(rw) {
+    if (!rw || !rw.mode || rw.mode === 'unknown') return t('quota.runway.unknown');
+    if (rw.mode === 'exhausted') return t('quota.runway.exhausted');
+    if (rw.mode === 'idle') return t('quota.runway.idle');
+    if (rw.willExhaustBeforeReset) {
+      if (rw.mode === 'recent_burst') {
+        return t('quota.runway.burst', { eta: fmtHoursCompact(rw.etaHours) });
+      }
+      return t('quota.runway.early', { lead: fmtHoursCompact(rw.leadHours) });
+    }
+    return t('quota.runway.rem', { pct: rw.projRemPct ?? 0 });
   }
 
   function fmtDelta(d) {
@@ -655,6 +708,7 @@
 
   function renderQuota() {
     const isUsed = state.quotaMode === 'used';
+    const isTokUnit = state.quotaEstUnit === 'tok';
     document.querySelectorAll('.qmode-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.qmode === state.quotaMode);
     });
@@ -665,6 +719,8 @@
       card.innerHTML = `<div class="section-note">${esc(t('quota.empty'))}</div>`;
       return;
     }
+
+    let unitToggleRendered = false;
 
     card.innerHTML = pools.map((p) => {
       const buckets = Array.isArray(p.buckets) && p.buckets.length
@@ -708,6 +764,106 @@
         `;
       }).join('');
 
+      const estBuckets = buckets.filter((b) => b.estimate && b.estimate.hybrid);
+      const showUnitToggle = estBuckets.length > 0 && !unitToggleRendered;
+      if (showUnitToggle) unitToggleRendered = true;
+
+      const matrixHtml = estBuckets.length > 0
+        ? `<div class="cap-matrix">${estBuckets.map((b) => {
+            const h = b.estimate.hybrid;
+            const winTitle = b.window === 'weekly' ? t('quota.estWeeklyTitle') : t('quota.est5hTitle');
+            const conf = estConfMeta(h);
+            const rw = h.runway || {};
+            const rwStatus = rw.status || 'neutral';
+            const rwText = renderRunwayText(rw);
+
+            let mainVal;
+            let subLeft;
+            if (!h.ok) {
+              mainVal = t('quota.conf.blocked');
+              subLeft = estWhyText(h.why);
+            } else if (isTokUnit) {
+              const remTok = Math.round((h.estFullNetTok || 0) * ((h.remPct || 0) / 100));
+              mainVal = `≈ ${fmtTok(h.estFullNetTok)} tok`;
+              subLeft = `${t('quota.leftShort', { val: fmtTok(remTok) })} · ${t('quota.apiShort', { usd: fmtEstUsd(h.estFullUsd) })}`;
+            } else {
+              mainVal = `≈ ${fmtEstUsd(h.estFullUsd)}`;
+              const tokPart = h.estFullNetTok > 0
+                ? ` · ${t('quota.netTokShort', { tok: fmtTok(h.estFullNetTok) })}`
+                : '';
+              subLeft = `${t('quota.leftShort', { val: fmtEstUsd(h.estRemUsd) })}${tokPart}`;
+            }
+
+            return `
+              <div class="cap-cell tabular-nums">
+                <div class="cap-cell-head">
+                  <span>${esc(winTitle)}</span>
+                  <span class="est-tag ${esc(conf.cls)}">${esc(conf.text)}</span>
+                </div>
+                <div class="cap-cell-main">${esc(mainVal)}</div>
+                <div class="cap-cell-sub">
+                  <span>${esc(subLeft)}</span>
+                  <span class="pace-pill ${esc(rwStatus)}">${esc(rwText)}</span>
+                </div>
+              </div>
+            `;
+          }).join('')}</div>`
+        : '';
+
+      const isDetailsOpen = state.openQuotaDetails.has(p.id);
+      const detailsHtml = estBuckets.length > 0
+        ? `
+          <details class="est-details" data-pool-details="${esc(p.id)}" ${isDetailsOpen ? 'open' : ''}>
+            <summary>${esc(t('quota.detailsSummary'))}</summary>
+            <div class="est-details-body">
+              <div class="est-detail-grid">${estBuckets.map((b) => {
+                const { hybrid: h, magpie: m, localUsage: loc } = b.estimate;
+                const winName = b.window === 'weekly' ? t('quota.winWeekly') : t('quota.win5h');
+                const usedPctStr = Number.isFinite(h.usedPct) ? h.usedPct.toFixed(1) : '0.0';
+                const callsLine = t('quota.detailsCalls', {
+                  calls: loc?.calls ?? 0,
+                  usd: fmtEstUsd(loc?.costUsd ?? 0),
+                  pct: usedPctStr,
+                });
+                const hybridLine = h.ok
+                  ? `${fmtEstUsd(h.estFullUsd)}${h.lowUsd ? ` (${fmtEstUsd(h.lowUsd)}–${fmtEstUsd(h.highUsd)})` : ''}`
+                  : estWhyText(h.why);
+                const magpieLine = m && m.ok
+                  ? `${fmtEstUsd(m.estFullUsd)}${m.carried ? ` (${t('quota.detailsCarried')})` : ''}`
+                  : estWhyText(m?.why);
+                const priorPart = h.priorUsd ? ` · ${t('quota.detailsPrior', { usd: fmtEstUsd(h.priorUsd) })}` : '';
+                const modelsList = Array.isArray(loc?.byModel) && loc.byModel.length
+                  ? loc.byModel.slice(0, 3).map((x) => `${shortModel(x.name)} ${fmtEstUsd(x.usd)}`).join(' · ')
+                  : '—';
+
+                let alertHtml = '';
+                if (h.leakDetected) {
+                  alertHtml = `<div class="est-alert-warn">${esc(t('quota.alertLeak', { pct: h.externalSharePct, magpie: m?.ok ? fmtEstUsd(m.estFullUsd) : '—' }))}</div>`;
+                } else if (h.regimeShift) {
+                  alertHtml = `<div class="est-alert-warn">${esc(t('quota.alertShift'))}</div>`;
+                } else if (h.why === 'credits') {
+                  alertHtml = `<div class="est-alert-danger">${esc(t('quota.alertCredits'))}</div>`;
+                }
+
+                return `
+                  <div class="est-detail-box tabular-nums">
+                    <div class="est-detail-head">
+                      <strong>${esc(winName)}</strong>
+                      <span>${esc(callsLine)}</span>
+                    </div>
+                    <div>${esc(t('quota.detailsHybrid'))}：<strong>${esc(hybridLine)}</strong></div>
+                    <div class="est-detail-muted">${esc(t('quota.detailsMagpie'))}：${esc(magpieLine)}${esc(priorPart)}</div>
+                    <div class="est-detail-muted">${esc(t('quota.detailsModels'))}：${esc(modelsList)}</div>
+                    ${alertHtml}
+                  </div>
+                `;
+              }).join('')}</div>
+              <div class="est-disclaimer">${esc(t('quota.disclaimer'))}</div>
+            </div>
+          </details>
+        `
+        : '';
+
       return `
         <div class="quota-pool">
           <div class="quota-row-top" title="${esc(p.description || '')}">
@@ -715,13 +871,46 @@
               <span class="agent-name">${esc(p.name)}</span>
               <span class="quota-pool-models">${esc(p.modelsSummary || '')}</span>
             </div>
+            ${showUnitToggle ? `
+              <div class="seg-group est-unit-seg" role="group" aria-label="${esc(t('quota.estUnitAria'))}">
+                <button type="button" class="seg-btn qest-unit-btn ${!isTokUnit ? 'active' : ''}" data-qunit="usd">${esc(t('quota.estUnitUsd'))}</button>
+                <button type="button" class="seg-btn qest-unit-btn ${isTokUnit ? 'active' : ''}" data-qunit="tok">${esc(t('quota.estUnitTok'))}</button>
+              </div>
+            ` : ''}
           </div>
-          <div class="quota-buckets">
+          <div class="quota-buckets" title="${esc(t('quota.barsTitle'))}">
             ${bucketsHtml}
           </div>
+          ${matrixHtml}
+          ${detailsHtml}
         </div>
       `;
     }).join('');
+
+    card.querySelectorAll('.quota-buckets').forEach((el) => {
+      el.addEventListener('click', () => {
+        setQuotaMode(state.quotaMode === 'remaining' ? 'used' : 'remaining');
+      });
+    });
+
+    card.querySelectorAll('.qest-unit-btn').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.quotaEstUnit = btn.dataset.qunit === 'tok' ? 'tok' : 'usd';
+        savePref('agyHud.quotaEstUnit', state.quotaEstUnit);
+        renderQuota();
+      });
+    });
+
+    card.querySelectorAll('details[data-pool-details]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const pid = det.getAttribute('data-pool-details');
+        if (!pid) return;
+        if (det.open) state.openQuotaDetails.add(pid);
+        else state.openQuotaDetails.delete(pid);
+      });
+    });
+
     state.lastQuotaResetRefreshAt = Date.now();
   }
 
@@ -1340,9 +1529,6 @@
       e.stopPropagation();
       setQuotaMode(btn.dataset.qmode);
     });
-  });
-  $('quota-card').addEventListener('click', () => {
-    setQuotaMode(state.quotaMode === 'remaining' ? 'used' : 'remaining');
   });
 
   document.querySelectorAll('.uscope-btn').forEach((btn) => {

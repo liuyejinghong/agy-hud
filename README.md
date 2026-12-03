@@ -16,8 +16,10 @@ Real-time telemetry HUD sidecar plugin for **Google Antigravity**, docked in the
   - Detects in-progress and just-completed `/compact` checkpoints immediately, pauses the 5-minute reference cache timer while active, and suggests `/compact` when context `>= 75%` and the cache has gone cold (`>= 5m` idle).
 - **Interactive Context Trend Curve** / **交互式上下文曲线**
   - Hover anywhere along the curve for per-step readout (`#step · Model · Context (Δ) · Output · Speed · TTFT`), highlights `/compact` checkpoints and `>= 30K` single-step spikes, and includes a dedicated `TTFT` / `首字` column in the detail table.
-- **5h & Weekly Quota Pools (with Manual Refresh)** / **配额监控（5h 与周限额 + 手动刷新）**
-  - Displays authoritative remaining/used percentages and reset countdowns for both 5-hour and weekly buckets across `Gemini` and `Claude & GPT` via `RetrieveUserQuotaSummary` (with `GetCascadeModelConfigData` fallback, click to toggle `Left / Used`, plus an instant `↻` refresh button).
+- **5h & Weekly Quota Pools, Capacity Estimation & Burn-Rate Runway** / **配额监控（5h / 周整窗预估、燃速预测与手动刷新）**
+  - Displays authoritative remaining/used percentages and reset countdowns for both 5-hour and weekly buckets across `Gemini` and `Claude & GPT` via `RetrieveUserQuotaSummary` (with `GetCascadeModelConfigData` fallback, click bars to toggle `Left / Used`, plus an instant `↻` refresh button).
+  - Estimates full-window and remaining API-equivalent USD / net token capacity per pool using minute-level local transcript windowing, delta-interval external-usage detection & calibration, cross-cycle Empirical Bayes priors (with change-point reset), pool-isolated dry-run credit guards, and dual-timescale burn-rate exhaustion alerts, with a collapsible Magpie-vs-Hybrid breakdown drawer.
+  - 展示 `Gemini` 与 `Claude & GPT` 的 5h / 周双窗口精确配额、重置倒计时与双列容量矩阵（支持 `USD / Tok` 切换），通过分钟级本地转录切窗、增量斜率外漏检测与校准、跨周期历史先验（含突变重校）、单池积分防污染护栏及双尺度燃速触顶预警，并提供可折叠的增强法与 Magpie 原生法明细对照。
 - **Session & Desktop Usage + API USD Value** / **本会话与桌面端用量 / 折算价值**
   - Switch between **Session** (`本会话`, breaking down Main vs Subagents tokens & USD cost) and **All** (`全部`, incrementally scanning local Antigravity Desktop `transcript.jsonl` across `Today / 7d / 30d`), with unified model names, cache hit rate, and editable pricing table (`sidecars/hud/pricing.json`, showing update date in the footer).
 - **Bilingual UI (`中 / EN`)** / **中英文即时切换**
